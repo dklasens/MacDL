@@ -1,4 +1,4 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.0
 import PackageDescription
 
 let package = Package(
@@ -7,8 +7,12 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "MacDL",
-            path: "Sources"
+            path: "Sources",
+            exclude: [
+                "Assets.xcassets",
+                "mdl.icon"
+            ]
         )
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )
-

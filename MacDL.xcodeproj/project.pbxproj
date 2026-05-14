@@ -10,11 +10,11 @@
 		AA000001 /* MacDLApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000011 /* MacDLApp.swift */; };
 		AA000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000012 /* ContentView.swift */; };
 		AA000003 /* DownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000013 /* DownloadEngine.swift */; };
-		AA000004 /* mdl.icon in Resources */ = {isa = PBXBuildFile; fileRef = 1A6841312F773C2F006978CC /* mdl.icon */; };
+		AA000004 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1A6841312F773C2F006978CC /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		1A6841312F773C2F006978CC /* mdl.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = mdl.icon; sourceTree = "<group>"; };
+		1A6841312F773C2F006978CC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AA000010 /* MacDL.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MacDL.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA000011 /* MacDLApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacDLApp.swift; sourceTree = "<group>"; };
 		AA000012 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
@@ -36,7 +36,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				AA000004 /* mdl.icon in Resources */,
+				AA000004 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -57,7 +57,7 @@
 				AA000011 /* MacDLApp.swift */,
 				AA000012 /* ContentView.swift */,
 				AA000013 /* DownloadEngine.swift */,
-				1A6841312F773C2F006978CC /* mdl.icon */,
+				1A6841312F773C2F006978CC /* Assets.xcassets */,
 			);
 			path = Sources;
 			sourceTree = "<group>";

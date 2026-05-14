@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import IOKit.pwr_mgt
 import os
 
 /// Downloads a URL to /dev/null in a loop using multiple concurrent connections.
@@ -37,13 +38,29 @@ final class DownloadEngine: NSObject, ObservableObject {
 
     private var speedTimer: Timer?
     private var watchdogTimer: Timer?
+    private var lastSpeedSampleTime: CFAbsoluteTime?
     private let maxHistoryPoints = 30
 
     private let counters = DelegateCounters()
+    private let powerAssertions = PowerAssertionController()
+    private let powerAssertionReason = "MacDL is stress-testing the network connection"
+    private var isRestartingAfterRangeValidationFailure = false
 
     // MARK: - Public API
 
+    deinit {
+        for (_, task) in activeTasks { task.cancel() }
+        activeTasks.removeAll()
+        taskToThread.removeAll()
+        completedThreads.removeAll()
+        session?.invalidateAndCancel()
+        speedTimer?.invalidate()
+        watchdogTimer?.invalidate()
+        powerAssertions.release()
+    }
+
     func start(urlString: String) {
+        guard !isRunning else { return }
         guard let url = URL(string: urlString), url.scheme == "http" || url.scheme == "https" else {
             status = "Invalid URL"
             return
@@ -56,6 +73,8 @@ final class DownloadEngine: NSObject, ObservableObject {
         speedHistory = []
         loopGeneration = 0
         serverIP = "—"
+        isRestartingAfterRangeValidationFailure = false
+        lastSpeedSampleTime = nil
         counters.reset()
 
         let config = URLSessionConfiguration.ephemeral
@@ -67,6 +86,9 @@ final class DownloadEngine: NSObject, ObservableObject {
         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
 
         isRunning = true
+        if let assertionError = powerAssertions.acquire(reason: powerAssertionReason) {
+            lastError = assertionError
+        }
         status = "Probing server…"
         probeAndStart(url: url)
     }
@@ -79,6 +101,10 @@ final class DownloadEngine: NSObject, ObservableObject {
         session = nil
         speedTimer?.invalidate()
         watchdogTimer?.invalidate()
+        speedTimer = nil
+        watchdogTimer = nil
+        lastSpeedSampleTime = nil
+        powerAssertions.release()
         currentSpeed = 0
         activeThreads = 0
         status = "Stopped"
@@ -92,6 +118,7 @@ final class DownloadEngine: NSObject, ObservableObject {
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
         session.dataTask(with: request) { [weak self] _, response, error in
             Task { @MainActor in
@@ -107,9 +134,58 @@ final class DownloadEngine: NSObject, ObservableObject {
                     self.contentLength = http.expectedContentLength > 0 ? http.expectedContentLength : 0
                 }
 
+                if self.threadCount > 1 && self.contentLength > 1 {
+                    self.probeRangeSupport(url: url)
+                } else {
+                    self.supportsRanges = false
+                    self.beginDownload()
+                }
+            }
+        }.resume()
+    }
+
+    private func probeRangeSupport(url: URL) {
+        guard let session else { return }
+
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+
+        session.dataTask(with: request) { [weak self] _, response, error in
+            Task { @MainActor in
+                guard let self, self.isRunning else { return }
+
+                if let error {
+                    self.supportsRanges = false
+                    self.lastError = "Range probe failed: \(error.localizedDescription)"
+                } else if let http = response as? HTTPURLResponse {
+                    self.supportsRanges = self.isValidRangeProbeResponse(http)
+                    if !self.supportsRanges {
+                        self.lastError = "Range probe returned HTTP \(http.statusCode); using 1 thread"
+                    }
+                } else {
+                    self.supportsRanges = false
+                    self.lastError = "Range probe returned a non-HTTP response; using 1 thread"
+                }
+
                 self.beginDownload()
             }
         }.resume()
+    }
+
+    private func isValidRangeProbeResponse(_ response: HTTPURLResponse) -> Bool {
+        guard response.statusCode == 206,
+              let contentRange = response.value(forHTTPHeaderField: "Content-Range")?.lowercased()
+        else {
+            return false
+        }
+
+        let expectedPrefix = "bytes 0-0/"
+        guard contentRange.hasPrefix(expectedPrefix) else { return false }
+
+        let total = String(contentRange.dropFirst(expectedPrefix.count))
+        return total == "\(contentLength)" || total == "*"
     }
 
     // MARK: - Download lifecycle
@@ -127,8 +203,9 @@ final class DownloadEngine: NSObject, ObservableObject {
         counters.resetForNewLoop()
 
         let effectiveThreads: Int
-        if supportsRanges && contentLength > 0 && threadCount > 1 {
-            effectiveThreads = threadCount
+        let rangeThreadCount = min(threadCount, Int(min(contentLength, Int64(threadCount))))
+        if supportsRanges && contentLength > 1 && rangeThreadCount > 1 {
+            effectiveThreads = rangeThreadCount
             status = "Downloading (\(effectiveThreads) threads)…"
         } else {
             effectiveThreads = 1
@@ -142,12 +219,14 @@ final class DownloadEngine: NSObject, ObservableObject {
         counters.configureThreads(count: effectiveThreads)
 
         let chunkSize = contentLength > 0 ? contentLength / Int64(effectiveThreads) : 0
+        let isRangedDownload = effectiveThreads > 1 && contentLength > 0
 
         for i in 0..<effectiveThreads {
             var request = URLRequest(url: url)
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
-            if effectiveThreads > 1 && contentLength > 0 {
+            if isRangedDownload {
                 let start = Int64(i) * chunkSize
                 let end = (i == effectiveThreads - 1) ? (contentLength - 1) : (Int64(i + 1) * chunkSize - 1)
                 request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
@@ -156,7 +235,7 @@ final class DownloadEngine: NSObject, ObservableObject {
             let task = session.dataTask(with: request)
             activeTasks[i] = task
             taskToThread[task.taskIdentifier] = i
-            counters.setTaskMapping(taskIdentifier: task.taskIdentifier, threadIdx: i)
+            counters.setTaskMapping(taskIdentifier: task.taskIdentifier, threadIdx: i, isRanged: isRangedDownload)
             task.resume()
         }
 
@@ -168,6 +247,7 @@ final class DownloadEngine: NSObject, ObservableObject {
         activeTasks.removeAll()
         taskToThread.removeAll()
         completedThreads.removeAll()
+        activeThreads = 0
     }
 
     // MARK: - Timers
@@ -175,19 +255,23 @@ final class DownloadEngine: NSObject, ObservableObject {
     private func startTimers(generation: Int) {
         speedTimer?.invalidate()
         watchdogTimer?.invalidate()
+        lastSpeedSampleTime = CFAbsoluteTimeGetCurrent()
 
         speedTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.loopGeneration == generation else { return }
 
+                let now = CFAbsoluteTimeGetCurrent()
+                let elapsed = max(now - (self.lastSpeedSampleTime ?? now), 0.001)
+                self.lastSpeedSampleTime = now
                 let windowBytes = self.counters.drainWindowBytes()
                 let loopBytes = self.counters.readLoopBytes()
 
-                self.currentSpeed = Double(windowBytes)
+                self.currentSpeed = Double(windowBytes) / elapsed
                 self.totalBytesAllTime += windowBytes
                 self.currentLoopBytes = loopBytes
 
-                self.speedHistory.append(Double(windowBytes))
+                self.speedHistory.append(self.currentSpeed)
                 if self.speedHistory.count > self.maxHistoryPoints {
                     self.speedHistory.removeFirst()
                 }
@@ -210,6 +294,23 @@ final class DownloadEngine: NSObject, ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    private func handleInvalidRangeResponse(threadIdx: Int, statusCode: Int?) {
+        guard isRunning, !isRestartingAfterRangeValidationFailure else { return }
+
+        isRestartingAfterRangeValidationFailure = true
+        supportsRanges = false
+        let statusDescription = statusCode.map { "HTTP \($0)" } ?? "a non-HTTP response"
+        lastError = "Thread \(threadIdx + 1): expected 206 Partial Content, got \(statusDescription); using 1 thread"
+        status = "Range validation failed – using 1 thread"
+        cancelActiveTasks()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.isRunning else { return }
+            self.isRestartingAfterRangeValidationFailure = false
+            self.beginDownload()
         }
     }
 
@@ -265,6 +366,7 @@ final class DelegateCounters: @unchecked Sendable {
     private var threadLastData: [Int: CFAbsoluteTime] = [:]
     private var threadHasData: [Int: Bool] = [:]
     private var taskToThread: [Int: Int] = [:]
+    private var rangedTasks: Set<Int> = []
 
     func reset() {
         os_unfair_lock_lock(&lock)
@@ -273,6 +375,7 @@ final class DelegateCounters: @unchecked Sendable {
         threadLastData.removeAll()
         threadHasData.removeAll()
         taskToThread.removeAll()
+        rangedTasks.removeAll()
         os_unfair_lock_unlock(&lock)
     }
 
@@ -283,6 +386,7 @@ final class DelegateCounters: @unchecked Sendable {
         threadLastData.removeAll()
         threadHasData.removeAll()
         taskToThread.removeAll()
+        rangedTasks.removeAll()
         os_unfair_lock_unlock(&lock)
     }
 
@@ -296,10 +400,29 @@ final class DelegateCounters: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
-    func setTaskMapping(taskIdentifier: Int, threadIdx: Int) {
+    func setTaskMapping(taskIdentifier: Int, threadIdx: Int, isRanged: Bool) {
         os_unfair_lock_lock(&lock)
         taskToThread[taskIdentifier] = threadIdx
+        if isRanged {
+            rangedTasks.insert(taskIdentifier)
+        } else {
+            rangedTasks.remove(taskIdentifier)
+        }
         os_unfair_lock_unlock(&lock)
+    }
+
+    func invalidRangeResponse(forTask taskIdentifier: Int, statusCode: Int?) -> (threadIdx: Int, statusCode: Int?)? {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+
+        guard rangedTasks.contains(taskIdentifier),
+              statusCode != 206,
+              let threadIdx = taskToThread[taskIdentifier]
+        else {
+            return nil
+        }
+
+        return (threadIdx, statusCode)
     }
 
     /// Hot path — called from delegate queue on every data chunk.
@@ -347,6 +470,56 @@ final class DelegateCounters: @unchecked Sendable {
     }
 }
 
+// MARK: - Power assertions
+
+final class PowerAssertionController {
+    private var assertionID = IOPMAssertionID(kIOPMNullAssertionID)
+    private var activity: NSObjectProtocol?
+
+    var isActive: Bool {
+        assertionID != IOPMAssertionID(kIOPMNullAssertionID) || activity != nil
+    }
+
+    func acquire(reason: String) -> String? {
+        guard !isActive else { return nil }
+
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [
+                .userInitiated,
+                .automaticTerminationDisabled,
+                .suddenTerminationDisabled
+            ],
+            reason: reason
+        )
+
+        let result = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypeNoIdleSleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            reason as CFString,
+            &assertionID
+        )
+
+        if result != kIOReturnSuccess {
+            assertionID = IOPMAssertionID(kIOPMNullAssertionID)
+            return "Power assertion failed: IOKit error \(result)"
+        }
+
+        return nil
+    }
+
+    func release() {
+        if assertionID != IOPMAssertionID(kIOPMNullAssertionID) {
+            IOPMAssertionRelease(assertionID)
+            assertionID = IOPMAssertionID(kIOPMNullAssertionID)
+        }
+
+        if let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
+    }
+}
+
 // MARK: - URLSessionDataDelegate
 
 extension DownloadEngine: URLSessionDataDelegate {
@@ -354,6 +527,15 @@ extension DownloadEngine: URLSessionDataDelegate {
     nonisolated func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                                 didReceive response: URLResponse,
                                 completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let statusCode = (response as? HTTPURLResponse)?.statusCode
+        if let failure = counters.invalidRangeResponse(forTask: dataTask.taskIdentifier, statusCode: statusCode) {
+            Task { @MainActor in
+                self.handleInvalidRangeResponse(threadIdx: failure.threadIdx, statusCode: failure.statusCode)
+            }
+            completionHandler(.cancel)
+            return
+        }
+
         completionHandler(.allow)
     }
 

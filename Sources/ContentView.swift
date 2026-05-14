@@ -200,6 +200,11 @@ struct ContentView: View {
         }
         .padding(20)
         .frame(width: 440)
+        .onDisappear {
+            if engine.isRunning {
+                engine.stop()
+            }
+        }
     }
 
     // MARK: - Helpers
